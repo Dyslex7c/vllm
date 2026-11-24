@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
 )
@@ -127,6 +128,52 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+class _DecodePageBudget:
+    """Unallocated full-attention pages owed to requests near a decode boundary."""
+
+    def __init__(self, groups: tuple[FullAttentionManager, ...], horizon: int):
+        self.groups = groups
+        self.horizon = horizon
+        self.outstanding = 0
+        self.pending: dict[str, tuple[tuple[int, ...], int]] = {}
+
+    def targets(self, request: Request, max_model_len: int) -> tuple[int, ...]:
+        params = request.sampling_params
+        if params is None or not params.min_tokens or request.resumable:
+            return ()
+        # The last sampled token has no KV slot. On resume the prompt and
+        # already-generated output are both part of the sequence to replay.
+        length = request.num_tokens
+        last_slot = min(
+            length + self.horizon,
+            request.num_prompt_tokens + params.min_tokens - 1,
+            max_model_len - 1,
+        )
+        if last_slot <= length:
+            return ()
+        targets = []
+        for group in self.groups:
+            pages = cdiv(length, group.block_size)
+            targets.append(pages + 1 if pages * group.block_size < last_slot else 0)
+        return tuple(targets) if any(targets) else ()
+
+    def refresh(self, req_id: str, targets: tuple[int, ...]) -> None:
+        """Charge only missing pages, including unallocated prefill chunks."""
+        self.discard(req_id)
+        remaining = sum(
+            max(0, target - len(group.req_to_blocks[req_id]))
+            for group, target in zip(self.groups, targets)
+        )
+        if remaining:
+            self.pending[req_id] = (targets, remaining)
+            self.outstanding += remaining
+
+    def discard(self, req_id: str) -> None:
+        entry = self.pending.pop(req_id, None)
+        if entry is not None:
+            self.outstanding -= entry[1]
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -144,6 +191,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        decode_page_horizon: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -195,6 +243,16 @@ class KVCacheManager:
             if manager.retains_longer_hit
         )
         self.kv_cache_config = kv_cache_config
+        self.decode_page_budget = None
+        if decode_page_horizon:
+            # Subclasses (e.g. HiSparse) have different residency semantics.
+            groups = tuple(
+                m
+                for m in self.coordinator.single_type_managers
+                if type(m) is FullAttentionManager
+            )
+            if groups:
+                self.decode_page_budget = _DecodePageBudget(groups, decode_page_horizon)
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -542,6 +600,8 @@ class KVCacheManager:
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
         full_sequence_shortfall = 0
+        budget = self.decode_page_budget
+        targets: tuple[int, ...] = ()
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
@@ -558,6 +618,10 @@ class KVCacheManager:
                 prefill_end=prefill_end,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
+            if budget is not None:
+                targets = budget.targets(request, self.max_model_len)
+                if has_scheduled_reqs:
+                    required_blocks += budget.outstanding + sum(t > 0 for t in targets)
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
@@ -637,6 +701,14 @@ class KVCacheManager:
             num_encoder_tokens,
         )
 
+        if budget is not None:
+            if targets:
+                budget.refresh(request.request_id, targets)
+            elif request.request_id in budget.pending and any(new_blocks):
+                budget.refresh(
+                    request.request_id, budget.pending[request.request_id][0]
+                )
+
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
@@ -664,6 +736,8 @@ class KVCacheManager:
             request: The request to free the blocks.
 
         """
+        if self.decode_page_budget is not None:
+            self.decode_page_budget.discard(request.request_id)
         self.coordinator.free(request)
 
     def remove_skipped_blocks(
@@ -698,6 +772,8 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
+        if self.decode_page_budget is not None:
+            self.decode_page_budget.discard(request.request_id)
         return self.coordinator.pop_blocks_for_free(request)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

@@ -378,6 +378,15 @@ class Scheduler(SchedulerInterface):
             hash_block_size=hash_block_size,
             metrics_collector=self.kv_metrics_collector,
             watermark=self.scheduler_config.watermark,
+            decode_page_horizon=(
+                self.scheduler_config.decode_page_horizon
+                if self.scheduler_config.scheduler_reserve_full_isl
+                and speculative_config is None
+                and self.connector is None
+                and self.num_sampled_tokens_per_step == 1
+                and not self.is_encoder_decoder
+                else 0
+            ),
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),

@@ -694,6 +694,7 @@ class EngineArgs:
     disable_chunked_mm_input: bool = SchedulerConfig.disable_chunked_mm_input
     encoder_cache_size: int | None = None
 
+    decode_page_horizon: int = SchedulerConfig.decode_page_horizon
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
@@ -1796,6 +1797,9 @@ class EngineArgs:
             "--scheduler-reserve-full-isl",
             **scheduler_kwargs["scheduler_reserve_full_isl"],
         )
+        scheduler_group.add_argument(
+            "--decode-page-horizon", **scheduler_kwargs["decode_page_horizon"]
+        )
         scheduler_group.add_argument("--watermark", **scheduler_kwargs["watermark"])
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
@@ -2693,6 +2697,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
+            decode_page_horizon=self.decode_page_horizon,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
             cache_aware_admission_window=self.cache_aware_admission_window,

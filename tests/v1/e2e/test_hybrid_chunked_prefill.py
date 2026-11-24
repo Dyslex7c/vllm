@@ -6,7 +6,9 @@ import pytest
 from tests.v1.core.utils import uniform_spec
 from vllm import SamplingParams
 from vllm.platforms import current_platform
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.metrics.reader import Counter
 
 from ...utils import large_gpu_mark
 
@@ -117,6 +119,50 @@ def test_mtp_speculative_mixed_batch_short_prefill(
         assert "43" in responses[1], (
             "The second response should contain the correct value of 42+1=43."
         )
+
+
+@large_gpu_mark(min_gb=24)
+def test_qwen_decode_page_admission(vllm_runner, monkeypatch):
+    """Decode a burst through its first page crossing in a bounded hybrid pool."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        QWEN_MODEL,
+        max_model_len=1536,
+        max_num_seqs=32,
+        max_num_batched_tokens=24576,
+        num_gpu_blocks_override=32,
+        enforce_eager=True,
+        enable_extensible_kv_cache=False,
+        enable_prefix_caching=False,
+        async_scheduling=False,
+        speculative_config=None,
+        disable_log_stats=False,
+        decode_page_horizon=3,
+        mamba_ssm_cache_dtype="float16",
+        language_model_only=True,
+    ) as runner:
+        llm = runner.get_llm()
+        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+        groups = scheduler.kv_cache_config.kv_cache_groups
+        (page,) = {
+            g.block_size for g in groups if g.manager_cls is FullAttentionManager
+        }
+
+        def preemptions():
+            return next(
+                m.value
+                for m in llm.get_metrics()
+                if isinstance(m, Counter) and m.name == "vllm:num_preemptions"
+            )
+
+        before = preemptions()
+        params = SamplingParams(temperature=0, min_tokens=4, max_tokens=4)
+        outputs = llm.generate(
+            [{"prompt_token_ids": [i + 1] * (page - 2)} for i in range(32)], params
+        )
+        assert len(outputs) == 32
+        assert all(len(output.outputs[0].token_ids) == 4 for output in outputs)
+        assert preemptions() == before
 
 
 def _get_mamba_block_size(llm) -> int:

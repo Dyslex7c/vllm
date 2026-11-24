@@ -229,6 +229,12 @@ class SchedulerConfig:
     checking the first chunk. Prevents over-admission and KV cache thrashing
     with chunked prefill."""
 
+    decode_page_horizon: int = Field(default=0, ge=0)
+    """With full-ISL admission, budget the next full-attention page when
+    `min_tokens` requires crossing into it within this many decode steps.
+    Zero disables the policy. Applies to autoregressive decoding without
+    speculation or a KV connector."""
+
     watermark: float = Field(default=0.0, ge=0.0, lt=1.0)
     """Fraction of total KV cache blocks to keep free (the watermark) when
     admitting waiting or preempted requests into the running queue. This headroom
@@ -356,6 +362,7 @@ class SchedulerConfig:
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
+            "decode_page_horizon",
             "watermark",
             "prefill_schedule_interval",
             "async_scheduling",

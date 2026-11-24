@@ -46,6 +46,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
@@ -5940,6 +5941,64 @@ def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
     )
 
     assert (blocks is not None) is fits
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("enable_caching", [False, True])
+@pytest.mark.parametrize("chunk_size", [8, 20])
+def test_decode_page_admission(enable_caching, chunk_size):
+    # Five usable pages. Each prompt needs two, and its minimum output
+    # requires a third. Two full prompts fit, two crossing requests do not.
+    manager = make_kv_cache_manager(
+        KVCacheConfig(
+            num_blocks=6,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(
+                    ["attn"],
+                    AttentionSpec(
+                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                    ),
+                )
+            ],
+        ),
+        max_model_len=96,
+        enable_caching=enable_caching,
+        hash_block_size=16,
+        decode_page_horizon=13,
+    )
+    sampling = SamplingParams(min_tokens=14, max_tokens=14)
+    first, second = [
+        make_request(str(i), [i] * 20, 16, sha256, sampling_params=sampling)
+        for i in range(2)
+    ]
+
+    def admit(request):
+        return manager.allocate_slots(request, chunk_size, full_sequence_must_fit=True)
+
+    assert admit(first) is not None
+    assert manager.block_pool.get_num_free_blocks() == 5 - cdiv(chunk_size, 16)
+    assert admit(second) is None
+    first.num_computed_tokens = chunk_size
+    assert manager.allocate_slots(first, 33 - chunk_size) is not None
+    assert admit(second) is None
+    # The 13th output is sampled from slot 32. A request ending there
+    # can use the two remaining pages even while the first request runs.
+    fits = make_request(
+        "fits",
+        [2] * 20,
+        16,
+        sha256,
+        sampling_params=SamplingParams(min_tokens=13, max_tokens=13),
+    )
+    assert admit(fits) is not None
+    manager.free(fits)
+    manager.free(first)
+    assert admit(second) is not None
+    # An abort before the crossing must also release its admission credit.
+    manager.free(second)
+    all_pages = make_request("all", [2] * 80, 16, sha256)
+    assert admit(all_pages) is not None
 
 
 def test_can_fit_full_sequence_full_attention_still_gates_oversized():

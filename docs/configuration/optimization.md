@@ -84,6 +84,14 @@ You can monitor the number of preemption requests through Prometheus metrics exp
 
 In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as recomputation has lower overhead in the V1 architecture.
 
+For fixed-length generation with an explicit `min_tokens`, use
+`--decode-page-horizon 32` to budget the next full-attention page if the
+request needs it within 32 decode steps. The scheduler accounts for this
+capacity during full-input admission and allocates the page when decode reaches
+it. A horizon of zero (the default) disables this policy. Speculative decoding
+and KV connectors use their existing admission policies. Compare throughput
+and tail latency on your workload: delaying admission can reduce batch size.
+
 ## Chunked Prefill
 
 Chunked prefill allows vLLM to process large prefills in smaller chunks and batch them together with decode requests. This feature helps improve both throughput and latency by better balancing compute-bound (prefill) and memory-bound (decode) operations.
